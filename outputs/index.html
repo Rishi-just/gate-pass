@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gate Pass Request System</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, sans-serif; color: #222; }
+    main { display: grid; grid-template-columns: repeat(4, 1fr); min-height: 100vh; }
+    section { min-width: 0; padding: 20px; }
+    section:not(:last-child) { border-right: 1px solid #999; }
+    .box { padding: 16px; border: 1px solid #bbb; border-radius: 8px; background: #fff; }
+    .muted { color: #666; }
+    .flow-step { border-left: 3px solid #4b78d0; margin-bottom: 12px; }
+    .step-label { margin: 0 0 8px; color: #4b78d0; font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: .04em; }
+    .flow-arrow { margin: 4px 0 12px 18px; color: #777; font-size: 20px; line-height: 1; }
+    .message-preview { padding: 10px; border-radius: 6px; background: #f3f5f8; line-height: 1.45; overflow-wrap: anywhere; }
+    .status { display: inline-block; padding: 4px 8px; border-radius: 999px; background: #fff2d6; color: #805400; font-size: 12px; }
+    .status-approved { background: #e5f5eb; color: #176b36; }
+    label { display: block; margin: 12px 0 5px; font-size: 14px; font-weight: bold; }
+    input, textarea { width: 100%; padding: 10px; border: 1px solid #aaa; border-radius: 6px; font: inherit; }
+    textarea { min-height: 90px; resize: vertical; }
+    button { cursor: pointer; font: inherit; }
+    .add-button, .send-button { width: 100%; margin-top: 12px; padding: 11px 12px; border: 0; border-radius: 6px; background: #2768c7; color: #fff; }
+    .add-button:hover, .send-button:hover { background: #1d54a4; }
+    .queue-list { display: grid; gap: 10px; margin-top: 16px; }
+    .queue-item { padding: 12px; border: 1px solid #ddd; border-radius: 7px; background: #fafafa; cursor: pointer; }
+    .queue-item.selected { border-color: #2768c7; background: #eef4ff; }
+    .queue-item p { margin: 6px 0 0; line-height: 1.4; overflow-wrap: anywhere; }
+    .queue-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
+    .phone { max-width: 270px; margin: 20px auto; padding: 10px; border: 3px solid #222; border-radius: 28px; background: #17191d; box-shadow: 0 8px 24px #0002; }
+    .phone-screen { min-height: 400px; padding: 16px 12px; border-radius: 19px; background: #eef1f6; }
+    .phone-top { display: flex; justify-content: space-between; margin-bottom: 30px; font-size: 12px; font-weight: bold; }
+    .phone-date { margin-bottom: 12px; color: #555; font-size: 13px; text-align: center; }
+    .notification { padding: 13px; border: 1px solid #ddd; border-radius: 14px; background: #fff; box-shadow: 0 2px 8px #0001; }
+    .notification-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-bottom: 9px; font-size: 12px; }
+    .app-name { font-weight: bold; }
+    .notification p { margin: 6px 0; font-size: 13px; line-height: 1.4; }
+    .pass-card { margin-top: 14px; padding: 14px; border: 1px dashed #4b78d0; border-radius: 8px; background: #f7f9ff; }
+    .pass-card h3 { margin: 0 0 12px; text-align: center; }
+    .pass-row { margin: 8px 0; font-size: 14px; }
+    @media (max-width: 950px) { main { grid-template-columns: repeat(2, 1fr); } section { border-bottom: 1px solid #999; } }
+    @media (max-width: 560px) { main { grid-template-columns: 1fr; } section { border-right: 0 !important; } }
+  </style>
+</head>
+<body>
+  <main>
+    <section>
+      <h2>Request Queue</h2>
+      <p class="muted">Add a message here to try the queue. SMS connection comes later.</p>
+      <form class="box" id="request-form">
+        <label for="sender">Sender number or name</label>
+        <input id="sender" name="sender" placeholder="e.g. Student" required>
+        <label for="message">Message</label>
+        <textarea id="message" name="message" placeholder="Type the incoming message..." required></textarea>
+        <button class="add-button" type="submit">Add to request queue</button>
+      </form>
+      <div id="queue-list" class="queue-list" aria-live="polite">
+        <p id="empty-queue" class="muted">No requests in the queue yet.</p>
+      </div>
+    </section>
+
+    <section>
+      <h2>Request Processing</h2>
+      <p class="muted">Each queued message moves through these steps:</p>
+      <div class="box flow-step">
+        <p class="step-label">1 · New message</p>
+        <strong>Message received</strong>
+        <p class="message-preview" id="proc-message">"I need a gate pass to go out at 4 PM."</p>
+        <p class="muted" id="proc-from">From: Student (identified from sender details)</p>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">↓</div>
+      <div class="box flow-step">
+        <p class="step-label">2 · AI extracts context</p>
+        <p><strong>Request type:</strong> Gate pass</p>
+        <p><strong>Direction:</strong> <span id="proc-direction">Going out</span></p>
+        <p><strong>Time:</strong> <span id="proc-time">4 PM</span></p>
+        <p><strong>Requester:</strong> <span id="proc-requester">Student identity</span></p>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">↓</div>
+      <div class="box flow-step">
+        <p class="step-label">3 · Notify warden</p>
+        <span class="status" id="proc-status">Ready to send</span>
+        <p class="message-preview" id="proc-notify">Gate pass request: Student is requesting permission to go out at 4 PM.</p>
+        <p class="muted">To: Assigned warden number</p>
+      </div>
+    </section>
+
+    <section>
+      <h2>Warden Phone</h2>
+      <p class="muted">Example of the notification received:</p>
+      <div class="phone" role="img" aria-label="Phone mockup showing a gate pass request notification">
+        <div class="phone-screen">
+          <div class="phone-top"><span>9:41</span><span>● ● ● &nbsp; 100%</span></div>
+          <div class="phone-date">Today</div>
+          <div class="notification">
+            <div class="notification-head"><span class="app-name">Gate Pass Requests</span><span class="muted">now</span></div>
+            <p><strong id="phone-title">New request to go out</strong></p>
+            <p id="phone-body">Student is requesting a gate pass to leave at 4 PM.</p>
+            <p><strong>From:</strong> <span id="phone-from">Student identity</span></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Approved Gate Pass</h2>
+      <p class="muted">After the warden approves the request:</p>
+      <div class="box">
+        <span class="status status-approved" id="pass-status">Approved by warden</span>
+        <div class="pass-card">
+          <h3>GATE PASS</h3>
+          <div class="pass-row"><strong>Student:</strong> <span id="pass-student">Student identity</span></div>
+          <div class="pass-row"><strong>Purpose:</strong> <span id="pass-purpose">Request to go out</span></div>
+          <div class="pass-row"><strong>Approved time:</strong> <span id="pass-time">4 PM</span></div>
+          <div class="pass-row"><strong>Pass ID:</strong> <span id="pass-id">GP-0001</span></div>
+          <div class="pass-row" id="pass-link-row" style="display:none;"><a id="pass-link" href="#" target="_blank">Open Virtual Card</a></div>
+        </div>
+        <button class="add-button" id="approve-button" type="button">Approve request</button>
+        <button class="send-button" id="send-button" type="button">Send gate pass to student</button>
+        <p class="muted" id="send-feedback">The student receives the approved pass by message.</p>
+      </div>
+
+      <div class="box" style="margin-top: 14px;">
+        <label for="lookup-code">Check pass by code</label>
+        <input id="lookup-code" placeholder="e.g. GP-A3F91C">
+        <button class="add-button" id="lookup-button" type="button">Find pass details</button>
+        <div id="lookup-result" class="muted" style="margin-top:10px; font-size:13px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const form = document.getElementById('request-form');
+    const queueList = document.getElementById('queue-list');
+    const approveBtn = document.getElementById('approve-button');
+    const sendBtn = document.getElementById('send-button');
+    const sendFeedback = document.getElementById('send-feedback');
+
+    let requests = [];
+    let selectedId = null;
+
+    function formatStatus(status) {
+      if (status === 'expired') return 'Expired';
+      if (status === 'pass-sent') return 'Pass sent';
+      if (status === 'approved') return 'Approved';
+      if (status === 'processing') return 'Processing';
+      return 'New';
+    }
+
+    function renderSelected() {
+      const item = requests.find(r => r.id === selectedId) || requests[0];
+      if (!item) return;
+      selectedId = item.id;
+
+      document.getElementById('proc-message').textContent = `"${item.message}"`;
+      document.getElementById('proc-from').textContent = `From: ${item.sender}`;
+      document.getElementById('proc-direction').textContent = item.direction || 'Not specified';
+      document.getElementById('proc-time').textContent = item.time || 'Not specified';
+      document.getElementById('proc-requester').textContent = item.sender;
+      document.getElementById('proc-status').textContent = formatStatus(item.status);
+      document.getElementById('proc-notify').textContent =
+        `Gate pass request: ${item.sender} is requesting (${item.direction}) at ${item.time}.`;
+
+      document.getElementById('phone-title').textContent = `New request (${item.direction})`;
+      document.getElementById('phone-body').textContent =
+        `${item.sender} is requesting a gate pass (${item.direction}) at ${item.time}.`;
+      document.getElementById('phone-from').textContent = item.sender;
+
+      document.getElementById('pass-status').textContent = formatStatus(item.status);
+      document.getElementById('pass-student').textContent = item.sender;
+      document.getElementById('pass-purpose').textContent = item.direction;
+      document.getElementById('pass-time').textContent = item.time;
+      document.getElementById('pass-id').textContent = item.passId || 'Pending approval';
+
+      const passLinkRow = document.getElementById('pass-link-row');
+      const passLink = document.getElementById('pass-link');
+      if (item.passId) {
+        passLink.href = `/pass/${encodeURIComponent(item.passId)}`;
+        passLinkRow.style.display = 'block';
+      } else {
+        passLinkRow.style.display = 'none';
+      }
+
+      approveBtn.disabled = item.status === 'approved' || item.status === 'pass-sent' || item.status === 'expired';
+      sendBtn.disabled = item.status !== 'approved';
+    }
+
+    function renderQueue() {
+      queueList.innerHTML = '';
+      if (requests.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No requests in the queue yet.';
+        queueList.appendChild(empty);
+        return;
+      }
+
+      for (const req of requests) {
+        const item = document.createElement('article');
+        item.className = 'queue-item' + (req.id === selectedId ? ' selected' : '');
+        item.addEventListener('click', () => {
+          selectedId = req.id;
+          renderQueue();
+          renderSelected();
+        });
+
+        const meta = document.createElement('div');
+        meta.className = 'queue-meta';
+        const senderLine = document.createElement('strong');
+        senderLine.textContent = req.sender;
+        const status = document.createElement('span');
+        status.className = 'status' + (req.status === 'approved' || req.status === 'pass-sent' ? ' status-approved' : '');
+        status.textContent = formatStatus(req.status);
+        meta.append(senderLine, status);
+
+        const messageLine = document.createElement('p');
+        messageLine.textContent = req.message;
+        item.append(meta, messageLine);
+        queueList.appendChild(item);
+      }
+      renderSelected();
+    }
+
+    async function loadQueue() {
+      try {
+        const res = await fetch('/api/queue');
+        if (!res.ok) return;
+        requests = await res.json();
+        if (!selectedId && requests.length > 0) selectedId = requests[0].id;
+        renderQueue();
+      } catch (err) {
+        console.error('Failed to load queue:', err);
+      }
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const sender = document.getElementById('sender').value.trim();
+      const message = document.getElementById('message').value.trim();
+      if (!sender || !message) return;
+
+      const res = await fetch('/api/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sender, message })
+      });
+      if (res.ok) {
+        const created = await res.json();
+        selectedId = created.id;
+        form.reset();
+        document.getElementById('sender').focus();
+        await loadQueue();
+      }
+    });
+
+    approveBtn.addEventListener('click', async () => {
+      if (!selectedId) return;
+      const res = await fetch(`/api/queue/${encodeURIComponent(selectedId)}/approve`, { method: 'POST' });
+      if (res.ok) {
+        sendFeedback.textContent = 'Approved! Ready to send gate pass.';
+        await loadQueue();
+      }
+    });
+
+    sendBtn.addEventListener('click', async () => {
+      if (!selectedId) return;
+      const res = await fetch(`/api/queue/${encodeURIComponent(selectedId)}/send-pass`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        sendFeedback.textContent = data.message || 'Pass sent!';
+        await loadQueue();
+      } else {
+        sendFeedback.textContent = data.error || 'Failed to send pass.';
+      }
+    });
+
+    document.getElementById('lookup-button').addEventListener('click', async () => {
+      const code = document.getElementById('lookup-code').value.trim();
+      const resultEl = document.getElementById('lookup-result');
+      if (!code) return;
+      const res = await fetch(`/api/pass/${encodeURIComponent(code)}`);
+      if (!res.ok) {
+        resultEl.textContent = 'Pass not found.';
+        return;
+      }
+      const data = await res.json();
+      resultEl.innerHTML = `
+        <strong>${data.passId}</strong> (${data.status})<br>
+        Holder: ${data.holder}<br>
+        Direction: ${data.direction} · Time: ${data.time}<br>
+        Message: ${data.message}<br>
+        <a href="/pass/${encodeURIComponent(data.passId)}" target="_blank">Open Virtual Card</a>
+      `;
+    });
+
+    loadQueue();
+    setInterval(loadQueue, 3000);
+  </script>
+</body>
+</html>

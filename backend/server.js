@@ -1,0 +1,452 @@
+const express = require('express');
+const bodyParser = require('body-parser');
+const cors = require('cors');
+const { MessagingResponse } = require('twilio').twiml;
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+const DATA_FILE = path.join(__dirname, 'queue.json');
+const ENV_FILE = path.join(__dirname, '.env');
+const PASS_TTL_MS = 5 * 60 * 60 * 1000; // 5 hours
+
+// Load .env values without extra dependencies
+function loadEnv() {
+  if (!fs.existsSync(ENV_FILE)) return;
+  const lines = fs.readFileSync(ENV_FILE, 'utf-8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (!process.env[key]) process.env[key] = val;
+  }
+}
+loadEnv();
+
+const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN; // Set in .env
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const WARDEN_CHAT_ID = process.env.WARDEN_CHAT_ID;
+
+// Middleware
+app.use(cors());
+app.use(bodyParser.urlencoded({ extended: false }));
+app.use(bodyParser.json());
+app.use(express.static(path.join(__dirname, '../outputs')));
+
+// Load queue from file
+function loadQueue() {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      return JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Failed to load queue:', e);
+  }
+  return [];
+}
+
+// Save queue to file
+function saveQueue(queue) {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(queue, null, 2));
+  } catch (e) {
+    console.error('Failed to save queue:', e);
+  }
+}
+
+// Generate unique pass ID
+function generatePassId(queue = []) {
+  let code;
+  do {
+    code = 'GP-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+  } while (queue.some(r => r.passId === code));
+  return code;
+}
+
+// Simple keyword extraction (same logic as frontend)
+function extractContext(message) {
+  const direction = message.toLowerCase().includes('out') ? 'Going out' : 'Coming in';
+  const timeMatch = message.match(/(\d{1,2}\s*(?:am|pm|AM|PM))/i);
+  const time = timeMatch ? timeMatch[1].toUpperCase() : 'Not specified';
+  return { direction, time };
+}
+
+// Twilio webhook endpoint - receives incoming SMS
+app.post('/webhook/sms', (req, res) => {
+  const from = req.body.From || 'Unknown';
+  const body = req.body.Body || '';
+  const messageSid = req.body.MessageSid;
+
+  console.log(`Incoming SMS from ${from}: ${body}`);
+
+  const queue = loadQueue();
+  const { direction, time } = extractContext(body);
+
+  const newRequest = {
+    id: messageSid || Date.now().toString(),
+    sender: from,
+    message: body,
+    direction,
+    time,
+    status: 'new',
+    createdAt: new Date().toISOString()
+  };
+
+  queue.unshift(newRequest); // Add to front
+  saveQueue(queue);
+
+  // Respond with TwiML (empty response = no auto-reply)
+  const twiml = new MessagingResponse();
+  res.type('text/xml').send(twiml.toString());
+});
+
+// API: Get all queued requests
+app.get('/api/queue', (req, res) => {
+  const queue = loadQueue();
+  res.json(queue);
+});
+
+// API: Add new request (for test form)
+app.post('/api/queue', (req, res) => {
+  const { sender, message } = req.body;
+  if (!sender || !message) {
+    return res.status(400).json({ error: 'sender and message required' });
+  }
+
+  const queue = loadQueue();
+  const { direction, time } = extractContext(message);
+
+  const newRequest = {
+    id: Date.now().toString(),
+    sender,
+    message,
+    direction,
+    time,
+    status: 'new',
+    createdAt: new Date().toISOString()
+  };
+
+  queue.unshift(newRequest);
+  saveQueue(queue);
+  res.status(201).json(newRequest);
+});
+
+// API: Get single request by ID
+app.get('/api/queue/:id', (req, res) => {
+  const queue = loadQueue();
+  const request = queue.find(r => r.id === req.params.id);
+  if (!request) return res.status(404).json({ error: 'Not found' });
+  res.json(request);
+});
+
+// API: Update request status (for warden approval)
+app.patch('/api/queue/:id', (req, res) => {
+  const queue = loadQueue();
+  const index = queue.findIndex(r => r.id === req.params.id);
+  if (index === -1) return res.status(404).json({ error: 'Not found' });
+
+  const { status, passId, approvedTime } = req.body;
+  if (status) queue[index].status = status;
+  if (passId) queue[index].passId = passId;
+  if (approvedTime) queue[index].approvedTime = approvedTime;
+  queue[index].updatedAt = new Date().toISOString();
+
+  saveQueue(queue);
+  res.json(queue[index]);
+});
+
+// API: Approve request (generates pass)
+app.post('/api/queue/:id/approve', (req, res) => {
+  const queue = loadQueue();
+  const index = queue.findIndex(r => r.id === req.params.id);
+  if (index === -1) return res.status(404).json({ error: 'Not found' });
+
+  const passId = queue[index].passId || generatePassId(queue);
+  queue[index].status = 'approved';
+  queue[index].passId = passId;
+  queue[index].approvedAt = new Date().toISOString();
+  saveQueue(queue);
+
+  res.json({ ...queue[index], passId });
+});
+
+// API: Send pass to student (uses Telegram if chatId is present, auto-deletes after 5 hours)
+app.post('/api/queue/:id/send-pass', async (req, res) => {
+  const queue = loadQueue();
+  const index = queue.findIndex(r => r.id === req.params.id);
+  if (index === -1) return res.status(404).json({ error: 'Not found' });
+
+  const item = queue[index];
+  if (!item.passId) item.passId = generatePassId(queue);
+
+  const now = Date.now();
+  const sentAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + PASS_TTL_MS).toISOString();
+  const expiryDisplay = new Date(now + PASS_TTL_MS).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  let sentVia = 'simulated';
+
+  if (item.chatId && TELEGRAM_BOT_TOKEN) {
+    const passText = [
+      '🎫 VIRTUAL GATE PASS',
+      '━━━━━━━━━━━━━━━━━━',
+      `Code: ${item.passId}`,
+      `Holder: ${item.sender}`,
+      `Direction: ${item.direction}`,
+      `Time: ${item.time}`,
+      `Valid Until: ${expiryDisplay} (5 hrs)`,
+      '━━━━━━━━━━━━━━━━━━',
+      'Auto-deletes after 5 hours.'
+    ].join('\n');
+    const result = await sendTelegramMessage(item.chatId, passText);
+    if (!result.ok) {
+      return res.status(502).json({ error: 'Failed to send Telegram message' });
+    }
+    item.telegramMessageId = result.messageId;
+    sentVia = 'telegram';
+  }
+
+  item.status = 'pass-sent';
+  item.sentAt = sentAt;
+  item.expiresAt = expiresAt;
+  saveQueue(queue);
+
+  res.json({
+    success: true,
+    sentVia,
+    passId: item.passId,
+    expiresAt,
+    message: `Virtual card sent (${sentVia}). Auto-deletes in 5 hours.`
+  });
+});
+
+// API: Lookup full pass and holder details by unique code
+app.get('/api/pass/:code', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const queue = loadQueue();
+  const item = queue.find(r => (r.passId || '').toUpperCase() === code);
+  if (!item) return res.status(404).json({ error: 'Pass not found' });
+
+  const isExpired = item.status === 'expired' || (item.expiresAt && Date.now() >= Date.parse(item.expiresAt));
+  res.json({
+    passId: item.passId,
+    holder: item.sender,
+    source: item.source || 'web',
+    message: item.message,
+    direction: item.direction,
+    time: item.time,
+    status: isExpired ? 'expired' : item.status,
+    isExpired,
+    createdAt: item.createdAt,
+    approvedAt: item.approvedAt || null,
+    sentAt: item.sentAt || null,
+    expiresAt: item.expiresAt || null
+  });
+});
+
+// Virtual Gate Pass Card view by unique code
+app.get('/pass/:code', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const queue = loadQueue();
+  const item = queue.find(r => (r.passId || '').toUpperCase() === code);
+  if (!item) {
+    return res.status(404).send('<h2>Pass not found</h2><p>Check the code and try again.</p>');
+  }
+
+  const isExpired = item.status === 'expired' || (item.expiresAt && Date.now() >= Date.parse(item.expiresAt));
+  const esc = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Gate Pass ${esc(item.passId)}</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f3f5f8; margin: 0; padding: 24px; display: grid; place-items: center; min-height: 100vh; }
+    .card { max-width: 380px; width: 100%; background: #fff; border: 2px dashed #4b78d0; border-radius: 12px; padding: 20px; box-shadow: 0 8px 24px #0001; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: bold; background: ${isExpired ? '#fde8e8' : '#e5f5eb'}; color: ${isExpired ? '#9b1c1c' : '#176b36'}; }
+    h1 { margin: 10px 0 4px; font-size: 20px; }
+    .code { font-size: 24px; font-weight: bold; color: #2768c7; letter-spacing: 1px; margin-bottom: 14px; }
+    .row { margin: 8px 0; font-size: 14px; }
+    .muted { color: #666; font-size: 12px; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">${isExpired ? 'EXPIRED' : 'ACTIVE PASS'}</span>
+    <h1>VIRTUAL GATE PASS</h1>
+    <div class="code">${esc(item.passId)}</div>
+    <div class="row"><strong>Pass Holder:</strong> ${esc(item.sender)}</div>
+    <div class="row"><strong>Direction:</strong> ${esc(item.direction)}</div>
+    <div class="row"><strong>Requested Time:</strong> ${esc(item.time)}</div>
+    <div class="row"><strong>Message:</strong> ${esc(item.message)}</div>
+    <div class="row"><strong>Approved At:</strong> ${esc(item.approvedAt ? new Date(item.approvedAt).toLocaleString() : 'N/A')}</div>
+    <div class="row"><strong>Expires At:</strong> ${esc(item.expiresAt ? new Date(item.expiresAt).toLocaleString() : 'N/A')}</div>
+    <p class="muted">Auto-deletes from Telegram 5 hours after sending.</p>
+  </div>
+</body>
+</html>`);
+});
+
+// Telegram helpers (long polling - works on localhost without ngrok)
+async function sendTelegramMessage(chatId, text) {
+  if (!TELEGRAM_BOT_TOKEN || !chatId) return { ok: false };
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text })
+    });
+    const data = await resp.json();
+    return { ok: Boolean(data.ok), messageId: data.result && data.result.message_id };
+  } catch (err) {
+    console.error('Telegram sendMessage error:', err.message);
+    return { ok: false };
+  }
+}
+
+async function deleteTelegramMessage(chatId, messageId) {
+  if (!TELEGRAM_BOT_TOKEN || !chatId || !messageId) return false;
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/deleteMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId })
+    });
+    const data = await resp.json();
+    return Boolean(data.ok);
+  } catch (err) {
+    console.error('Telegram deleteMessage error:', err.message);
+    return false;
+  }
+}
+
+async function cleanupExpiredPasses() {
+  const queue = loadQueue();
+  const now = Date.now();
+  let changed = false;
+
+  for (const item of queue) {
+    if (item.expiresAt && item.status !== 'expired' && now >= Date.parse(item.expiresAt)) {
+      if (item.chatId && item.telegramMessageId) {
+        await deleteTelegramMessage(item.chatId, item.telegramMessageId);
+      }
+      item.status = 'expired';
+      item.expiredAt = new Date(now).toISOString();
+      changed = true;
+    }
+  }
+
+  if (changed) saveQueue(queue);
+}
+
+async function handleTelegramUpdate(update) {
+  const msg = update.message;
+  if (!msg || !msg.text || !msg.chat) return;
+
+  const chatId = msg.chat.id;
+  const text = msg.text.trim();
+  const from = msg.from || {};
+  const fullName = [from.first_name, from.last_name].filter(Boolean).join(' ');
+  const sender = from.username ? `@${from.username}` : (fullName || `User ${chatId}`);
+
+  if (text === '/start') {
+    await sendTelegramMessage(
+      chatId,
+      `Welcome! Send your gate pass request (example: "I need a gate pass to go out at 4 PM").\nTo check a code, send: /check GP-XXXXXX\nYour Chat ID: ${chatId}`
+    );
+    return;
+  }
+
+  const checkMatch = text.match(/^(?:\/check\s+)?(GP-[A-F0-9]{4,8})$/i);
+  if (checkMatch) {
+    const code = checkMatch[1].toUpperCase();
+    const queue = loadQueue();
+    const found = queue.find(r => (r.passId || '').toUpperCase() === code);
+    if (!found) {
+      await sendTelegramMessage(chatId, `Pass ${code} not found.`);
+      return;
+    }
+    const isExpired = found.status === 'expired' || (found.expiresAt && Date.now() >= Date.parse(found.expiresAt));
+    const details = [
+      `Code: ${found.passId}`,
+      `Status: ${isExpired ? 'EXPIRED' : found.status.toUpperCase()}`,
+      `Holder: ${found.sender}`,
+      `Direction: ${found.direction}`,
+      `Time: ${found.time}`,
+      `Message: ${found.message}`
+    ].join('\n');
+    await sendTelegramMessage(chatId, details);
+    return;
+  }
+
+  console.log(`Incoming Telegram from ${sender} (${chatId}): ${text}`);
+
+  const queue = loadQueue();
+  const { direction, time } = extractContext(text);
+  const newRequest = {
+    id: `tg-${msg.message_id}-${Date.now()}`,
+    source: 'telegram',
+    chatId,
+    sender,
+    message: text,
+    direction,
+    time,
+    status: 'new',
+    createdAt: new Date().toISOString()
+  };
+
+  queue.unshift(newRequest);
+  saveQueue(queue);
+
+  await sendTelegramMessage(chatId, 'Request received! Waiting for warden approval.');
+  if (WARDEN_CHAT_ID) {
+    await sendTelegramMessage(
+      WARDEN_CHAT_ID,
+      `New Gate Pass Request\nFrom: ${sender}\nDirection: ${direction}\nTime: ${time}\nMessage: "${text}"`
+    );
+  }
+}
+
+async function startTelegramPolling() {
+  if (!TELEGRAM_BOT_TOKEN) return;
+  let offset = 0;
+  console.log('Telegram bot polling started.');
+
+  while (true) {
+    try {
+      const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?offset=${offset}&timeout=25`;
+      const resp = await fetch(url);
+      const data = await resp.json();
+      if (data.ok && Array.isArray(data.result)) {
+        for (const update of data.result) {
+          offset = update.update_id + 1;
+          await handleTelegramUpdate(update);
+        }
+      } else {
+        await new Promise(r => setTimeout(r, 3000));
+      }
+    } catch (err) {
+      console.error('Telegram polling error:', err.message);
+      await new Promise(r => setTimeout(r, 5000));
+    }
+  }
+}
+
+// Serve the main HTML
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, '../outputs/index.html'));
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+  console.log(`Twilio webhook: http://localhost:${PORT}/webhook/sms`);
+  console.log(`Queue API: http://localhost:${PORT}/api/queue`);
+  cleanupExpiredPasses();
+  setInterval(cleanupExpiredPasses, 60 * 1000);
+  startTelegramPolling();
+});
