@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#176b36">
+  <link rel="manifest" href="/guard-manifest.json">
+  <title>Gate Pass Guard</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, sans-serif; background: #f3f5f8; color: #222; padding: 20px; display: grid; place-items: center; min-height: 100vh; }
+    .app { width: 100%; max-width: 400px; background: #fff; border-radius: 14px; padding: 20px; box-shadow: 0 8px 24px #0001; }
+    h1 { margin: 0 0 6px; font-size: 22px; color: #176b36; }
+    .muted { color: #666; font-size: 13px; margin: 0 0 16px; }
+    input { width: 100%; padding: 14px; border: 2px solid #bbb; border-radius: 8px; font-size: 18px; text-transform: uppercase; letter-spacing: 1px; text-align: center; }
+    button { width: 100%; margin-top: 12px; padding: 14px; border: 0; border-radius: 8px; font-size: 16px; font-weight: bold; cursor: pointer; color: #fff; background: #176b36; }
+    button:hover { background: #115329; }
+    .use-btn { background: #2768c7; }
+    .use-btn:hover { background: #1d54a4; }
+    .result { margin-top: 18px; padding: 16px; border-radius: 10px; display: none; }
+    .valid { display: block; background: #e5f5eb; border: 2px solid #176b36; }
+    .invalid { display: block; background: #fde8e8; border: 2px solid #9b1c1c; }
+    .badge { font-size: 18px; font-weight: bold; margin-bottom: 10px; }
+    .row { margin: 6px 0; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <h1>Gate Guard Check</h1>
+    <p class="muted">Enter the student's gate pass code to verify exit.</p>
+    <input id="code-input" placeholder="GP-XXXXXX" autocomplete="off">
+    <button id="verify-btn" type="button">Verify Code</button>
+
+    <div id="result-box" class="result">
+      <div id="result-badge" class="badge"></div>
+      <div id="result-details"></div>
+      <button id="mark-used-btn" class="use-btn" type="button" style="display:none;">Allow Exit &amp; Mark Used</button>
+    </div>
+  </main>
+
+  <script>
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+    const codeInput = document.getElementById('code-input');
+    const verifyBtn = document.getElementById('verify-btn');
+    const resultBox = document.getElementById('result-box');
+    const resultBadge = document.getElementById('result-badge');
+    const resultDetails = document.getElementById('result-details');
+    const markUsedBtn = document.getElementById('mark-used-btn');
+
+    let currentCode = null;
+
+    async function verifyCode() {
+      const code = codeInput.value.trim().toUpperCase();
+      if (!code) return;
+      currentCode = code;
+
+      const res = await fetch(`/api/pass/${encodeURIComponent(code)}`);
+      if (!res.ok) {
+        resultBox.className = 'result invalid';
+        resultBadge.textContent = 'INVALID CODE';
+        resultDetails.innerHTML = '<div class="row">No gate pass found for this code.</div>';
+        markUsedBtn.style.display = 'none';
+        return;
+      }
+
+      const d = await res.json();
+      if (d.isValid) {
+        resultBox.className = 'result valid';
+        resultBadge.textContent = 'VALID — ALLOW EXIT';
+        markUsedBtn.style.display = 'block';
+      } else {
+        resultBox.className = 'result invalid';
+        resultBadge.textContent = d.isUsed ? 'ALREADY USED' : (d.isExpired ? 'EXPIRED' : `NOT APPROVED (${d.status.toUpperCase()})`);
+        markUsedBtn.style.display = 'none';
+      }
+
+      resultDetails.innerHTML = `
+        <div class="row"><strong>Code:</strong> ${d.passId}</div>
+        <div class="row"><strong>Student:</strong> ${d.studentName || '-'}</div>
+        <div class="row"><strong>Parent:</strong> ${d.holder}</div>
+        <div class="row"><strong>Direction:</strong> ${d.direction}</div>
+        <div class="row"><strong>Time:</strong> ${d.time}</div>
+        <div class="row"><strong>Expires:</strong> ${d.expiresAt ? new Date(d.expiresAt).toLocaleString() : 'N/A'}</div>
+      `;
+    }
+
+    verifyBtn.addEventListener('click', verifyCode);
+    codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') verifyCode(); });
+
+    markUsedBtn.addEventListener('click', async () => {
+      if (!currentCode) return;
+      const res = await fetch(`/api/pass/${encodeURIComponent(currentCode)}/use`, { method: 'POST' });
+      if (res.ok) await verifyCode();
+    });
+  </script>
+</body>
+</html>

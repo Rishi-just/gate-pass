@@ -135,10 +135,11 @@ function parseContactsInput(text, contactsArray) {
           const firstIsPhone = /^[\+\d\s\-()]{7,}$/.test(parts[0]);
           const name = firstIsPhone ? parts[1] : parts[0];
           const phone = firstIsPhone ? parts[0] : parts[1];
+          const studentPhone = parts[2] || '';
           if (/^name$/i.test(name) && /^phone/i.test(phone)) continue;
-          rawList.push({ name, phone });
+          rawList.push({ name, phone, studentPhone });
         } else {
-          rawList.push({ name: clean, phone: '' });
+          rawList.push({ name: clean, phone: '', studentPhone: '' });
         }
       }
     }
@@ -152,6 +153,7 @@ function parseContactsInput(text, contactsArray) {
         id: normalizePhone(item.phone) || item.name.toLowerCase(),
         name: item.name,
         phone: item.phone,
+        studentPhone: item.studentPhone || '',
         studentName: extractStudentName(item.name)
       });
     } else {
@@ -168,18 +170,18 @@ function matchParentSender(sender) {
 
   for (const p of parents) {
     if (senderPhone && normalizePhone(p.phone) === senderPhone) {
-      return { isParent: true, parentName: p.name, studentName: p.studentName };
+      return { isParent: true, parentName: p.name, studentName: p.studentName, studentPhone: p.studentPhone || '' };
     }
     if (p.name.toLowerCase() === senderStr.toLowerCase()) {
-      return { isParent: true, parentName: p.name, studentName: p.studentName };
+      return { isParent: true, parentName: p.name, studentName: p.studentName, studentPhone: p.studentPhone || '' };
     }
   }
 
   if (/\bfather\s+of\b/i.test(senderStr)) {
-    return { isParent: true, parentName: senderStr, studentName: extractStudentName(senderStr) };
+    return { isParent: true, parentName: senderStr, studentName: extractStudentName(senderStr), studentPhone: '' };
   }
 
-  return { isParent: false, parentName: '', studentName: '' };
+  return { isParent: false, parentName: '', studentName: '', studentPhone: '' };
 }
 
 // Generate unique pass ID
@@ -415,7 +417,8 @@ app.post('/api/queue/:id/send-pass', async (req, res) => {
   const expiryDisplay = new Date(now + PASS_TTL_MS).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   let sentVia = 'simulated';
 
-  if (item.whatsappPhone && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID) {
+  const targetWhatsApp = item.studentPhone || item.whatsappPhone;
+  if (targetWhatsApp && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID) {
     const waText = [
       'VIRTUAL GATE PASS',
       '------------------',
@@ -428,7 +431,7 @@ app.post('/api/queue/:id/send-pass', async (req, res) => {
       '------------------',
       'Show this pass at the gate.'
     ].filter(Boolean).join('\n');
-    const waOk = await sendWhatsAppMessage(item.whatsappPhone, waText);
+    const waOk = await sendWhatsAppMessage(targetWhatsApp, waText);
     if (!waOk) {
       return res.status(502).json({ error: 'Failed to send WhatsApp message' });
     }
@@ -467,7 +470,24 @@ app.post('/api/queue/:id/send-pass', async (req, res) => {
   });
 });
 
-// API: Lookup full pass and holder details by unique code
+// API: Reject request (warden)
+app.post('/api/queue/:id/reject', async (req, res) => {
+  const queue = loadQueue();
+  const index = queue.findIndex(r => r.id === req.params.id);
+  if (index === -1) return res.status(404).json({ error: 'Not found' });
+
+  queue[index].status = 'rejected';
+  queue[index].rejectedAt = new Date().toISOString();
+  saveQueue(queue);
+
+  const item = queue[index];
+  if (item.whatsappPhone && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID) {
+    await sendWhatsAppMessage(item.whatsappPhone, 'Your gate pass request was rejected by the warden.');
+  }
+  res.json(item);
+});
+
+// API: Lookup full pass and holder details by unique code (used by Guard App)
 app.get('/api/pass/:code', (req, res) => {
   const code = String(req.params.code || '').trim().toUpperCase();
   const queue = loadQueue();
@@ -475,20 +495,45 @@ app.get('/api/pass/:code', (req, res) => {
   if (!item) return res.status(404).json({ error: 'Pass not found' });
 
   const isExpired = item.status === 'expired' || (item.expiresAt && Date.now() >= Date.parse(item.expiresAt));
+  const isUsed = item.status === 'used';
+  const isValid = !isExpired && !isUsed && (item.status === 'approved' || item.status === 'pass-sent');
+
   res.json({
     passId: item.passId,
     holder: item.sender,
+    studentName: item.studentName || extractStudentName(item.sender),
     source: item.source || 'web',
     message: item.message,
     direction: item.direction,
     time: item.time,
     status: isExpired ? 'expired' : item.status,
     isExpired,
+    isUsed,
+    isValid,
     createdAt: item.createdAt,
     approvedAt: item.approvedAt || null,
     sentAt: item.sentAt || null,
+    usedAt: item.usedAt || null,
     expiresAt: item.expiresAt || null
   });
+});
+
+// API: Guard marks pass as used (student exited)
+app.post('/api/pass/:code/use', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const queue = loadQueue();
+  const index = queue.findIndex(r => (r.passId || '').toUpperCase() === code);
+  if (index === -1) return res.status(404).json({ error: 'Pass not found' });
+
+  const item = queue[index];
+  const isExpired = item.status === 'expired' || (item.expiresAt && Date.now() >= Date.parse(item.expiresAt));
+  if (isExpired) return res.status(400).json({ error: 'Pass is expired' });
+  if (item.status === 'used') return res.status(400).json({ error: 'Pass already used' });
+
+  item.status = 'used';
+  item.usedAt = new Date().toISOString();
+  saveQueue(queue);
+  res.json({ success: true, passId: item.passId, usedAt: item.usedAt });
 });
 
 // Virtual Gate Pass Card view by unique code
@@ -808,12 +853,18 @@ app.post('/webhook/telegram', async (req, res) => {
   res.status(200).json({ ok: true });
 });
 
-// Serve the main HTML and PWA files
+// Serve the main HTML, Guard App, and PWA files
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../outputs/index.html'));
 });
+app.get('/guard', (req, res) => {
+  res.sendFile(path.join(__dirname, '../outputs/guard.html'));
+});
 app.get('/manifest.json', (req, res) => {
   res.sendFile(path.join(__dirname, '../outputs/manifest.json'));
+});
+app.get('/guard-manifest.json', (req, res) => {
+  res.sendFile(path.join(__dirname, '../outputs/guard-manifest.json'));
 });
 app.get('/sw.js', (req, res) => {
   res.setHeader('Content-Type', 'application/javascript');

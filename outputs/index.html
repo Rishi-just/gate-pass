@@ -103,7 +103,7 @@
 
     <section>
       <h2>Warden App</h2>
-      <p class="muted">Install this page as an app and allow notifications:</p>
+      <p class="muted">Install this page as an app and allow notifications. <a href="/guard" target="_blank">Open Guard App</a></p>
       <button class="add-button" id="enable-notif-btn" type="button" style="margin-bottom:12px;">Enable Warden Notifications</button>
       <div class="phone" role="img" aria-label="Phone mockup showing a gate pass request notification">
         <div class="phone-screen">
@@ -114,7 +114,8 @@
             <p><strong id="phone-title">New request to go out</strong></p>
             <p id="phone-body">Father of Rishi Nagar is requesting a gate pass at 4 PM.</p>
             <p><strong>From:</strong> <span id="phone-from">Father of Rishi Nagar</span></p>
-            <button class="add-button" id="warden-approve-send-btn" type="button">Approve &amp; Send on WhatsApp</button>
+            <button class="add-button" id="warden-approve-send-btn" type="button">Approve &amp; Send Code</button>
+            <button class="add-button" id="warden-reject-btn" type="button" style="background:#9b1c1c; margin-top:6px;">Reject</button>
           </div>
         </div>
       </div>
@@ -279,6 +280,15 @@
       const data = await sendRes.json();
       sendFeedback.textContent = sendRes.ok ? (data.message || 'Approved & sent!') : (data.error || 'Failed to send.');
       await loadQueue();
+    });
+
+    document.getElementById('warden-reject-btn').addEventListener('click', async () => {
+      if (!selectedId) return;
+      const res = await fetch(`/api/queue/${encodeURIComponent(selectedId)}/reject`, { method: 'POST' });
+      if (res.ok) {
+        sendFeedback.textContent = 'Request rejected.';
+        await loadQueue();
+      }
     });
 
     async function loadQueue() {

@@ -1,0 +1,8 @@
+{
+  "name": "Gate Pass Guard",
+  "short_name": "Gate Guard",
+  "start_url": "/guard",
+  "display": "standalone",
+  "background_color": "#f3f5f8",
+  "theme_color": "#176b36"
+}
