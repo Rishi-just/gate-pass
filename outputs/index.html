@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Gate Pass Request System</title>
+  <meta name="theme-color" content="#2768c7">
+  <link rel="manifest" href="/manifest.json">
+  <title>Gate Pass Warden</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: Arial, sans-serif; color: #222; }
@@ -100,17 +102,19 @@
     </section>
 
     <section>
-      <h2>Warden Phone</h2>
-      <p class="muted">Example of the notification received:</p>
+      <h2>Warden App</h2>
+      <p class="muted">Install this page as an app and allow notifications:</p>
+      <button class="add-button" id="enable-notif-btn" type="button" style="margin-bottom:12px;">Enable Warden Notifications</button>
       <div class="phone" role="img" aria-label="Phone mockup showing a gate pass request notification">
         <div class="phone-screen">
           <div class="phone-top"><span>9:41</span><span>● ● ● &nbsp; 100%</span></div>
           <div class="phone-date">Today</div>
           <div class="notification">
-            <div class="notification-head"><span class="app-name">Gate Pass Requests</span><span class="muted">now</span></div>
+            <div class="notification-head"><span class="app-name">Gate Pass Warden</span><span class="muted">now</span></div>
             <p><strong id="phone-title">New request to go out</strong></p>
-            <p id="phone-body">Student is requesting a gate pass to leave at 4 PM.</p>
-            <p><strong>From:</strong> <span id="phone-from">Student identity</span></p>
+            <p id="phone-body">Father of Rishi Nagar is requesting a gate pass at 4 PM.</p>
+            <p><strong>From:</strong> <span id="phone-from">Father of Rishi Nagar</span></p>
+            <button class="add-button" id="warden-approve-send-btn" type="button">Approve &amp; Send on WhatsApp</button>
           </div>
         </div>
       </div>
@@ -235,11 +239,61 @@
       renderSelected();
     }
 
+    const enableNotifBtn = document.getElementById('enable-notif-btn');
+    const wardenApproveSendBtn = document.getElementById('warden-approve-send-btn');
+    let swRegistration = null;
+    const seenRequestIds = new Set();
+    let initialLoadDone = false;
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').then((reg) => {
+        swRegistration = reg;
+      }).catch(() => {});
+    }
+
+    enableNotifBtn.addEventListener('click', async () => {
+      if (!('Notification' in window)) {
+        sendFeedback.textContent = 'Notifications not supported in this browser.';
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      enableNotifBtn.textContent = perm === 'granted' ? 'Notifications Enabled' : 'Notifications Blocked';
+    });
+
+    function notifyWarden(item) {
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      const title = `Gate Pass: ${item.sender}`;
+      const options = { body: `${item.direction} at ${item.time} — "${item.message}"`, tag: item.id };
+      if (swRegistration && swRegistration.showNotification) {
+        swRegistration.showNotification(title, options);
+      } else {
+        new Notification(title, options);
+      }
+    }
+
+    wardenApproveSendBtn.addEventListener('click', async () => {
+      if (!selectedId) return;
+      const approveRes = await fetch(`/api/queue/${encodeURIComponent(selectedId)}/approve`, { method: 'POST' });
+      if (!approveRes.ok) return;
+      const sendRes = await fetch(`/api/queue/${encodeURIComponent(selectedId)}/send-pass`, { method: 'POST' });
+      const data = await sendRes.json();
+      sendFeedback.textContent = sendRes.ok ? (data.message || 'Approved & sent!') : (data.error || 'Failed to send.');
+      await loadQueue();
+    });
+
     async function loadQueue() {
       try {
         const res = await fetch('/api/queue');
         if (!res.ok) return;
-        requests = await res.json();
+        const nextRequests = await res.json();
+        for (const r of nextRequests) {
+          if (initialLoadDone && !seenRequestIds.has(r.id) && r.status === 'new') {
+            notifyWarden(r);
+          }
+          seenRequestIds.add(r.id);
+        }
+        initialLoadDone = true;
+        requests = nextRequests;
         if (!selectedId && requests.length > 0) selectedId = requests[0].id;
         renderQueue();
       } catch (err) {

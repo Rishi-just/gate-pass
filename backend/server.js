@@ -43,6 +43,9 @@ const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN; // Set in .env
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WARDEN_CHAT_ID = process.env.WARDEN_CHAT_ID;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;
+const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
+const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'gatepass-verify';
 
 // Middleware
 app.use(cors());
@@ -412,7 +415,25 @@ app.post('/api/queue/:id/send-pass', async (req, res) => {
   const expiryDisplay = new Date(now + PASS_TTL_MS).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   let sentVia = 'simulated';
 
-  if (item.chatId && TELEGRAM_BOT_TOKEN) {
+  if (item.whatsappPhone && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID) {
+    const waText = [
+      'VIRTUAL GATE PASS',
+      '------------------',
+      `Code: ${item.passId}`,
+      `Parent: ${item.sender}`,
+      item.studentName ? `Student: ${item.studentName}` : null,
+      `Direction: ${item.direction}`,
+      `Time: ${item.time}`,
+      `Valid Until: ${expiryDisplay} (5 hrs)`,
+      '------------------',
+      'Show this pass at the gate.'
+    ].filter(Boolean).join('\n');
+    const waOk = await sendWhatsAppMessage(item.whatsappPhone, waText);
+    if (!waOk) {
+      return res.status(502).json({ error: 'Failed to send WhatsApp message' });
+    }
+    sentVia = 'whatsapp';
+  } else if (item.chatId && TELEGRAM_BOT_TOKEN) {
     const passText = [
       '🎫 VIRTUAL GATE PASS',
       '━━━━━━━━━━━━━━━━━━',
@@ -680,6 +701,102 @@ async function startTelegramPolling() {
   }
 }
 
+// WhatsApp Cloud API helpers & webhook
+async function sendWhatsAppMessage(toPhone, text) {
+  if (!WHATSAPP_TOKEN || !WHATSAPP_PHONE_NUMBER_ID || !toPhone) return false;
+  try {
+    const resp = await fetch(
+      `https://graph.facebook.com/v21.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: String(toPhone).replace(/\D/g, ''),
+          type: 'text',
+          text: { body: text }
+        })
+      }
+    );
+    const data = await resp.json();
+    if (!resp.ok) console.error('WhatsApp send error:', data);
+    return resp.ok;
+  } catch (err) {
+    console.error('WhatsApp sendMessage error:', err.message);
+    return false;
+  }
+}
+
+app.get('/webhook/whatsapp', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (mode === 'subscribe' && token === WHATSAPP_VERIFY_TOKEN) {
+    return res.status(200).send(challenge);
+  }
+  return res.sendStatus(403);
+});
+
+app.post('/webhook/whatsapp', async (req, res) => {
+  try {
+    const value = req.body?.entry?.[0]?.changes?.[0]?.value;
+    const msg = value?.messages?.[0];
+    if (!msg || msg.type !== 'text') return res.sendStatus(200);
+
+    const waPhone = msg.from;
+    const profileName = value?.contacts?.[0]?.profile?.name || '';
+    const text = (msg.text?.body || '').trim();
+    console.log(`Incoming WhatsApp from ${waPhone} (${profileName}): ${text}`);
+
+    const parentCheck = matchParentSender(waPhone).isParent
+      ? matchParentSender(waPhone)
+      : matchParentSender(profileName);
+
+    if (!parentCheck.isParent) {
+      await sendWhatsAppMessage(
+        waPhone,
+        'Rejected: Only shortlisted parents ("Father of <Student Name>") can request a gate pass.'
+      );
+      return res.sendStatus(200);
+    }
+
+    const analysis = await analyzeMessageWithAI(text, parentCheck.parentName);
+    if (!analysis.isGatePassRequest) {
+      await sendWhatsAppMessage(
+        waPhone,
+        'Ignored: Not a gate pass request. Example: "I need a gate pass to go out at 4 PM"'
+      );
+      return res.sendStatus(200);
+    }
+
+    const queue = loadQueue();
+    const newRequest = {
+      id: `wa-${msg.id || Date.now()}`,
+      source: 'whatsapp',
+      whatsappPhone: waPhone,
+      sender: parentCheck.parentName,
+      studentName: parentCheck.studentName,
+      phone: waPhone,
+      message: text,
+      direction: analysis.direction,
+      time: analysis.time,
+      filteredBy: analysis.filteredBy,
+      status: 'new',
+      createdAt: new Date().toISOString()
+    };
+    queue.unshift(newRequest);
+    saveQueue(queue);
+
+    await sendWhatsAppMessage(waPhone, 'Request received! Waiting for warden approval.');
+  } catch (err) {
+    console.error('WhatsApp webhook error:', err.message);
+  }
+  return res.sendStatus(200);
+});
+
 // Telegram webhook endpoint (used on Vercel serverless)
 app.post('/webhook/telegram', async (req, res) => {
   try {
@@ -691,9 +808,16 @@ app.post('/webhook/telegram', async (req, res) => {
   res.status(200).json({ ok: true });
 });
 
-// Serve the main HTML
+// Serve the main HTML and PWA files
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../outputs/index.html'));
+});
+app.get('/manifest.json', (req, res) => {
+  res.sendFile(path.join(__dirname, '../outputs/manifest.json'));
+});
+app.get('/sw.js', (req, res) => {
+  res.setHeader('Content-Type', 'application/javascript');
+  res.sendFile(path.join(__dirname, '../outputs/sw.js'));
 });
 
 if (!IS_VERCEL && require.main === module) {
