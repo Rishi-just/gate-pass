@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gate Pass</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, sans-serif; color: #222; background: #f5f7fa; }
+    header { padding: 14px 16px; background: #2768c7; color: #fff; }
+    header h1 { margin: 0 0 8px; font-size: 18px; }
+    .server-bar { display: flex; gap: 8px; }
+    .server-bar input { flex: 1; padding: 8px 10px; border: 0; border-radius: 6px; font-size: 13px; }
+    .server-bar button { padding: 8px 12px; border: 0; border-radius: 6px; background: #163f7d; color: #fff; font-weight: bold; }
+    main { padding: 14px; display: grid; gap: 14px; }
+    .box { padding: 14px; border: 1px solid #ddd; border-radius: 10px; background: #fff; }
+    h2 { margin: 0 0 10px; font-size: 16px; }
+    .muted { color: #666; font-size: 13px; }
+    label { display: block; margin: 10px 0 4px; font-size: 13px; font-weight: bold; }
+    input, textarea { width: 100%; padding: 10px; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
+    textarea { min-height: 75px; }
+    button { cursor: pointer; font: inherit; }
+    .btn { width: 100%; margin-top: 10px; padding: 11px; border: 0; border-radius: 6px; background: #2768c7; color: #fff; font-weight: bold; }
+    .btn:disabled { opacity: 0.5; }
+    .queue-list { display: grid; gap: 8px; margin-top: 12px; }
+    .queue-item { padding: 10px; border: 1px solid #ddd; border-radius: 8px; background: #fafafa; }
+    .queue-item.selected { border-color: #2768c7; background: #eef4ff; }
+    .queue-meta { display: flex; justify-content: space-between; font-size: 13px; }
+    .status { display: inline-block; padding: 3px 8px; border-radius: 999px; background: #fff2d6; color: #805400; font-size: 12px; }
+    .status-approved { background: #e5f5eb; color: #176b36; }
+    .pass-card { margin-top: 10px; padding: 12px; border: 1px dashed #4b78d0; border-radius: 8px; background: #f7f9ff; }
+    .pass-row { margin: 6px 0; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Gate Pass App</h1>
+    <div class="server-bar">
+      <input id="server-url" placeholder="Backend URL (e.g. http://192.168.1.5:3001)">
+      <button id="save-server" type="button">Save</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="box">
+      <h2>Request Queue</h2>
+      <form id="request-form">
+        <label for="sender">Sender</label>
+        <input id="sender" placeholder="Student name or number" required>
+        <label for="message">Message</label>
+        <textarea id="message" placeholder="I need a gate pass to go out at 4 PM" required></textarea>
+        <button class="btn" type="submit">Add to queue</button>
+      </form>
+      <div id="queue-list" class="queue-list"></div>
+    </section>
+
+    <section class="box">
+      <h2>Selected Pass</h2>
+      <span class="status status-approved" id="pass-status">None</span>
+      <div class="pass-card">
+        <div class="pass-row"><strong>Code:</strong> <span id="pass-id">-</span></div>
+        <div class="pass-row"><strong>Student:</strong> <span id="pass-student">-</span></div>
+        <div class="pass-row"><strong>Direction:</strong> <span id="pass-purpose">-</span></div>
+        <div class="pass-row"><strong>Time:</strong> <span id="pass-time">-</span></div>
+        <div class="pass-row" id="pass-link-row" style="display:none;"><a id="pass-link" href="#" target="_blank">Open Virtual Card</a></div>
+      </div>
+      <button class="btn" id="approve-button" type="button">Approve request</button>
+      <button class="btn" id="send-button" type="button">Send gate pass to student</button>
+      <p class="muted" id="send-feedback"></p>
+    </section>
+
+    <section class="box">
+      <h2>Check Pass by Code</h2>
+      <input id="lookup-code" placeholder="e.g. GP-A3F91C">
+      <button class="btn" id="lookup-button" type="button">Find pass details</button>
+      <div id="lookup-result" class="muted" style="margin-top:10px;"></div>
+    </section>
+  </main>
+
+  <script>
+    const serverInput = document.getElementById('server-url');
+    const saveServerBtn = document.getElementById('save-server');
+    const form = document.getElementById('request-form');
+    const queueList = document.getElementById('queue-list');
+    const approveBtn = document.getElementById('approve-button');
+    const sendBtn = document.getElementById('send-button');
+    const sendFeedback = document.getElementById('send-feedback');
+
+    let baseUrl = localStorage.getItem('gp_server_url') || 'http://10.0.2.2:3001';
+    serverInput.value = baseUrl;
+
+    saveServerBtn.addEventListener('click', () => {
+      baseUrl = serverInput.value.trim().replace(/\/+$/, '');
+      localStorage.setItem('gp_server_url', baseUrl);
+      loadQueue();
+    });
+
+    let requests = [];
+    let selectedId = null;
+
+    function formatStatus(status) {
+      if (status === 'expired') return 'Expired';
+      if (status === 'pass-sent') return 'Pass sent';
+      if (status === 'approved') return 'Approved';
+      if (status === 'processing') return 'Processing';
+      return 'New';
+    }
+
+    function renderSelected() {
+      const item = requests.find(r => r.id === selectedId) || requests[0];
+      if (!item) return;
+      selectedId = item.id;
+
+      document.getElementById('pass-status').textContent = formatStatus(item.status);
+      document.getElementById('pass-id').textContent = item.passId || 'Pending approval';
+      document.getElementById('pass-student').textContent = item.sender;
+      document.getElementById('pass-purpose').textContent = item.direction;
+      document.getElementById('pass-time').textContent = item.time;
+
+      const passLinkRow = document.getElementById('pass-link-row');
+      const passLink = document.getElementById('pass-link');
+      if (item.passId) {
+        passLink.href = `${baseUrl}/pass/${encodeURIComponent(item.passId)}`;
+        passLinkRow.style.display = 'block';
+      } else {
+        passLinkRow.style.display = 'none';
+      }
+
+      approveBtn.disabled = item.status === 'approved' || item.status === 'pass-sent' || item.status === 'expired';
+      sendBtn.disabled = item.status !== 'approved';
+    }
+
+    function renderQueue() {
+      queueList.innerHTML = '';
+      if (requests.length === 0) {
+        queueList.innerHTML = '<p class="muted">No requests yet.</p>';
+        return;
+      }
+      for (const req of requests) {
+        const div = document.createElement('div');
+        div.className = 'queue-item' + (req.id === selectedId ? ' selected' : '');
+        div.onclick = () => { selectedId = req.id; renderQueue(); renderSelected(); };
+        div.innerHTML = `<div class="queue-meta"><strong>${req.sender}</strong><span class="status">${formatStatus(req.status)}</span></div><p style="margin:6px 0 0;font-size:13px;">${req.message}</p>`;
+        queueList.appendChild(div);
+      }
+      renderSelected();
+    }
+
+    async function loadQueue() {
+      try {
+        const res = await fetch(`${baseUrl}/api/queue`);
+        if (!res.ok) return;
+        requests = await res.json();
+        if (!selectedId && requests.length > 0) selectedId = requests[0].id;
+        renderQueue();
+      } catch (e) {
+        queueList.innerHTML = '<p class="muted">Cannot reach backend. Set your Server URL above.</p>';
+      }
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const sender = document.getElementById('sender').value.trim();
+      const message = document.getElementById('message').value.trim();
+      if (!sender || !message) return;
+      const res = await fetch(`${baseUrl}/api/queue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sender, message })
+      });
+      if (res.ok) {
+        const created = await res.json();
+        selectedId = created.id;
+        form.reset();
+        loadQueue();
+      }
+    });
+
+    approveBtn.addEventListener('click', async () => {
+      if (!selectedId) return;
+      const res = await fetch(`${baseUrl}/api/queue/${encodeURIComponent(selectedId)}/approve`, { method: 'POST' });
+      if (res.ok) { sendFeedback.textContent = 'Approved!'; loadQueue(); }
+    });
+
+    sendBtn.addEventListener('click', async () => {
+      if (!selectedId) return;
+      const res = await fetch(`${baseUrl}/api/queue/${encodeURIComponent(selectedId)}/send-pass`, { method: 'POST' });
+      const data = await res.json();
+      sendFeedback.textContent = res.ok ? (data.message || 'Pass sent!') : (data.error || 'Failed.');
+      if (res.ok) loadQueue();
+    });
+
+    document.getElementById('lookup-button').addEventListener('click', async () => {
+      const code = document.getElementById('lookup-code').value.trim();
+      const el = document.getElementById('lookup-result');
+      if (!code) return;
+      const res = await fetch(`${baseUrl}/api/pass/${encodeURIComponent(code)}`);
+      if (!res.ok) { el.textContent = 'Pass not found.'; return; }
+      const d = await res.json();
+      el.innerHTML = `<strong>${d.passId}</strong> (${d.status})<br>Holder: ${d.holder}<br>Direction: ${d.direction} · Time: ${d.time}`;
+    });
+
+    loadQueue();
+    setInterval(loadQueue, 4000);
+  </script>
+</body>
+</html>
