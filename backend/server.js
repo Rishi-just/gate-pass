@@ -11,6 +11,7 @@ const PORT = process.env.PORT || 3001;
 const IS_VERCEL = Boolean(process.env.VERCEL);
 const BUNDLED_DATA_FILE = path.join(__dirname, 'queue.json');
 const DATA_FILE = IS_VERCEL ? '/tmp/queue.json' : BUNDLED_DATA_FILE;
+const CONTACTS_FILE = IS_VERCEL ? '/tmp/contacts.json' : path.join(__dirname, 'contacts.json');
 const ENV_FILE = path.join(__dirname, '.env');
 const PASS_TTL_MS = 5 * 60 * 60 * 1000; // 5 hours
 
@@ -68,6 +69,114 @@ function saveQueue(queue) {
   } catch (e) {
     console.error('Failed to save queue:', e);
   }
+}
+
+// Load / save shortlisted parent contacts
+function loadContacts() {
+  try {
+    if (fs.existsSync(CONTACTS_FILE)) {
+      return JSON.parse(fs.readFileSync(CONTACTS_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Failed to load contacts:', e);
+  }
+  return { parents: [], rejected: [] };
+}
+
+function saveContacts(data) {
+  try {
+    fs.writeFileSync(CONTACTS_FILE, JSON.stringify(data, null, 2));
+  } catch (e) {
+    console.error('Failed to save contacts:', e);
+  }
+}
+
+function normalizePhone(val) {
+  const digits = String(val || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function extractStudentName(name) {
+  const match = String(name || '').match(/father\s+of\s+(.+)/i);
+  return match ? match[1].trim() : '';
+}
+
+function parseContactsInput(text, contactsArray) {
+  const rawList = [];
+  if (Array.isArray(contactsArray)) {
+    for (const c of contactsArray) {
+      if (c && (c.name || c.phone)) rawList.push({ name: String(c.name || '').trim(), phone: String(c.phone || '').trim() });
+    }
+  } else if (typeof text === 'string' && text.trim()) {
+    const trimmed = text.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const arr = JSON.parse(trimmed);
+        if (Array.isArray(arr)) return parseContactsInput(null, arr);
+      } catch (_) {}
+    }
+    if (/BEGIN:VCARD/i.test(trimmed)) {
+      const cards = trimmed.split(/BEGIN:VCARD/i);
+      for (const card of cards) {
+        const fn = (card.match(/FN[^:]*:(.+)/i) || [])[1];
+        const tel = (card.match(/TEL[^:]*:(.+)/i) || [])[1];
+        if (fn || tel) rawList.push({ name: (fn || '').trim(), phone: (tel || '').trim() });
+      }
+    } else {
+      const lines = trimmed.split(/\r?\n/);
+      for (const line of lines) {
+        const clean = line.trim();
+        if (!clean) continue;
+        const parts = clean.split(/[,;\t|]/).map(s => s.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          const firstIsPhone = /^[\+\d\s\-()]{7,}$/.test(parts[0]);
+          const name = firstIsPhone ? parts[1] : parts[0];
+          const phone = firstIsPhone ? parts[0] : parts[1];
+          if (/^name$/i.test(name) && /^phone/i.test(phone)) continue;
+          rawList.push({ name, phone });
+        } else {
+          rawList.push({ name: clean, phone: '' });
+        }
+      }
+    }
+  }
+
+  const parents = [];
+  const rejected = [];
+  for (const item of rawList) {
+    if (/\bfather\s+of\b/i.test(item.name)) {
+      parents.push({
+        id: normalizePhone(item.phone) || item.name.toLowerCase(),
+        name: item.name,
+        phone: item.phone,
+        studentName: extractStudentName(item.name)
+      });
+    } else {
+      rejected.push(item);
+    }
+  }
+  return { parents, rejected };
+}
+
+function matchParentSender(sender) {
+  const { parents } = loadContacts();
+  const senderStr = String(sender || '').trim();
+  const senderPhone = normalizePhone(senderStr);
+
+  for (const p of parents) {
+    if (senderPhone && normalizePhone(p.phone) === senderPhone) {
+      return { isParent: true, parentName: p.name, studentName: p.studentName };
+    }
+    if (p.name.toLowerCase() === senderStr.toLowerCase()) {
+      return { isParent: true, parentName: p.name, studentName: p.studentName };
+    }
+  }
+
+  if (/\bfather\s+of\b/i.test(senderStr)) {
+    return { isParent: true, parentName: senderStr, studentName: extractStudentName(senderStr) };
+  }
+
+  return { isParent: false, parentName: '', studentName: '' };
 }
 
 // Generate unique pass ID
@@ -146,7 +255,14 @@ app.post('/webhook/sms', async (req, res) => {
 
   console.log(`Incoming SMS from ${from}: ${body}`);
 
-  const analysis = await analyzeMessageWithAI(body, from);
+  const parentCheck = matchParentSender(from);
+  if (!parentCheck.isParent) {
+    console.log(`Rejected non-parent SMS from ${from}`);
+    const twiml = new MessagingResponse();
+    return res.type('text/xml').send(twiml.toString());
+  }
+
+  const analysis = await analyzeMessageWithAI(body, parentCheck.parentName);
   if (!analysis.isGatePassRequest) {
     console.log(`Ignored non-pass SMS from ${from}: ${analysis.reason}`);
     const twiml = new MessagingResponse();
@@ -156,7 +272,9 @@ app.post('/webhook/sms', async (req, res) => {
   const queue = loadQueue();
   const newRequest = {
     id: messageSid || Date.now().toString(),
-    sender: from,
+    sender: parentCheck.parentName,
+    studentName: parentCheck.studentName,
+    phone: from,
     message: body,
     direction: analysis.direction,
     time: analysis.time,
@@ -173,6 +291,24 @@ app.post('/webhook/sms', async (req, res) => {
   res.type('text/xml').send(twiml.toString());
 });
 
+// API: Parent Contacts upload & shortlist ("Father of ...")
+app.get('/api/contacts', (req, res) => {
+  const data = loadContacts();
+  res.json(data);
+});
+
+app.post('/api/contacts/upload', (req, res) => {
+  const { text, contacts } = req.body || {};
+  const parsed = parseContactsInput(text, contacts);
+  saveContacts(parsed);
+  res.json({
+    totalUploaded: parsed.parents.length + parsed.rejected.length,
+    shortlistedCount: parsed.parents.length,
+    rejectedCount: parsed.rejected.length,
+    ...parsed
+  });
+});
+
 // API: Get all queued requests
 app.get('/api/queue', (req, res) => {
   const queue = loadQueue();
@@ -186,7 +322,15 @@ app.post('/api/queue', async (req, res) => {
     return res.status(400).json({ error: 'sender and message required' });
   }
 
-  const analysis = await analyzeMessageWithAI(message, sender);
+  const parentCheck = matchParentSender(sender);
+  if (!parentCheck.isParent) {
+    return res.status(403).json({
+      ignored: true,
+      error: `Rejected: "${sender}" is not a shortlisted parent ("Father of ...").`
+    });
+  }
+
+  const analysis = await analyzeMessageWithAI(message, parentCheck.parentName);
   if (!analysis.isGatePassRequest) {
     return res.status(400).json({
       ignored: true,
@@ -198,7 +342,9 @@ app.post('/api/queue', async (req, res) => {
   const queue = loadQueue();
   const newRequest = {
     id: Date.now().toString(),
-    sender,
+    sender: parentCheck.parentName,
+    studentName: parentCheck.studentName,
+    phone: sender,
     message,
     direction: analysis.direction,
     time: analysis.time,
@@ -462,7 +608,17 @@ async function handleTelegramUpdate(update) {
 
   console.log(`Incoming Telegram from ${sender} (${chatId}): ${text}`);
 
-  const analysis = await analyzeMessageWithAI(text, sender);
+  const parentCheck = matchParentSender(sender);
+  if (!parentCheck.isParent) {
+    console.log(`Rejected non-parent Telegram from ${sender}`);
+    await sendTelegramMessage(
+      chatId,
+      'Rejected: Only shortlisted parents ("Father of <Student Name>") can request a gate pass.'
+    );
+    return;
+  }
+
+  const analysis = await analyzeMessageWithAI(text, parentCheck.parentName);
   if (!analysis.isGatePassRequest) {
     console.log(`Ignored non-pass Telegram from ${sender}: ${analysis.reason}`);
     await sendTelegramMessage(
@@ -477,7 +633,8 @@ async function handleTelegramUpdate(update) {
     id: `tg-${msg.message_id}-${Date.now()}`,
     source: 'telegram',
     chatId,
-    sender,
+    sender: parentCheck.parentName,
+    studentName: parentCheck.studentName,
     message: text,
     direction: analysis.direction,
     time: analysis.time,

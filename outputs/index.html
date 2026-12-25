@@ -47,11 +47,23 @@
 <body>
   <main>
     <section>
+      <h2>Parent Contacts</h2>
+      <p class="muted">Upload or paste numbers. Only <strong>Father of ...</strong> contacts are shortlisted.</p>
+      <div class="box" style="margin-bottom: 14px;">
+        <label for="contacts-file">Upload contacts (.csv, .txt, .vcf)</label>
+        <input id="contacts-file" type="file" accept=".csv,.txt,.vcf,.json">
+        <label for="contacts-text">Or paste contacts (Name, Number)</label>
+        <textarea id="contacts-text" placeholder="Father of Rishi Nagar, +919876543210&#10;Rishi Nagar, +919876543211"></textarea>
+        <button class="add-button" id="upload-contacts-btn" type="button">Upload &amp; shortlist parents</button>
+        <p class="muted" id="contacts-summary" style="margin-top:8px; font-size:13px;"></p>
+        <div id="parents-list" class="queue-list"></div>
+      </div>
+
       <h2>Request Queue</h2>
-      <p class="muted">Add a message here to try the queue. SMS connection comes later.</p>
+      <p class="muted">Only shortlisted <strong>Father of ...</strong> senders are accepted.</p>
       <form class="box" id="request-form">
         <label for="sender">Sender number or name</label>
-        <input id="sender" name="sender" placeholder="e.g. Student" required>
+        <input id="sender" name="sender" placeholder="e.g. Father of Rishi Nagar or +919876543210" required>
         <label for="message">Message</label>
         <textarea id="message" name="message" placeholder="Type the incoming message..." required></textarea>
         <button class="add-button" type="submit">Add to request queue</button>
@@ -298,6 +310,63 @@
       `;
     });
 
+    const contactsFile = document.getElementById('contacts-file');
+    const contactsText = document.getElementById('contacts-text');
+    const uploadContactsBtn = document.getElementById('upload-contacts-btn');
+    const contactsSummary = document.getElementById('contacts-summary');
+    const parentsList = document.getElementById('parents-list');
+
+    function renderParents(parents = [], rejectedCount = 0) {
+      parentsList.innerHTML = '';
+      if (parents.length === 0) {
+        contactsSummary.textContent = 'No shortlisted parents yet.';
+        return;
+      }
+      contactsSummary.textContent = `Shortlisted: ${parents.length} parent(s)` + (rejectedCount ? ` · Ignored: ${rejectedCount}` : '');
+      for (const p of parents) {
+        const div = document.createElement('div');
+        div.className = 'queue-item';
+        div.innerHTML = `<strong>${p.name}</strong><p class="muted">${p.phone || 'No phone'} · Student: ${p.studentName || '-'}</p>`;
+        div.addEventListener('click', () => {
+          document.getElementById('sender').value = p.phone || p.name;
+          document.getElementById('message').focus();
+        });
+        parentsList.appendChild(div);
+      }
+    }
+
+    async function loadContacts() {
+      try {
+        const res = await fetch('/api/contacts');
+        if (!res.ok) return;
+        const data = await res.json();
+        renderParents(data.parents || [], (data.rejected || []).length);
+      } catch (err) {
+        console.error('Failed to load contacts:', err);
+      }
+    }
+
+    contactsFile.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      contactsText.value = await file.text();
+    });
+
+    uploadContactsBtn.addEventListener('click', async () => {
+      const text = contactsText.value.trim();
+      if (!text) return;
+      const res = await fetch('/api/contacts/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        renderParents(data.parents || [], data.rejectedCount || 0);
+      }
+    });
+
+    loadContacts();
     loadQueue();
     setInterval(loadQueue, 3000);
   </script>
