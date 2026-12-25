@@ -8,9 +8,19 @@ const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const DATA_FILE = path.join(__dirname, 'queue.json');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const BUNDLED_DATA_FILE = path.join(__dirname, 'queue.json');
+const DATA_FILE = IS_VERCEL ? '/tmp/queue.json' : BUNDLED_DATA_FILE;
 const ENV_FILE = path.join(__dirname, '.env');
 const PASS_TTL_MS = 5 * 60 * 60 * 1000; // 5 hours
+
+if (IS_VERCEL && !fs.existsSync(DATA_FILE) && fs.existsSync(BUNDLED_DATA_FILE)) {
+  try {
+    fs.copyFileSync(BUNDLED_DATA_FILE, DATA_FILE);
+  } catch (e) {
+    console.error('Failed to seed /tmp/queue.json:', e);
+  }
+}
 
 // Load .env values without extra dependencies
 function loadEnv() {
@@ -437,16 +447,31 @@ async function startTelegramPolling() {
   }
 }
 
+// Telegram webhook endpoint (used on Vercel serverless)
+app.post('/webhook/telegram', async (req, res) => {
+  try {
+    await cleanupExpiredPasses();
+    await handleTelegramUpdate(req.body || {});
+  } catch (err) {
+    console.error('Telegram webhook error:', err.message);
+  }
+  res.status(200).json({ ok: true });
+});
+
 // Serve the main HTML
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../outputs/index.html'));
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-  console.log(`Twilio webhook: http://localhost:${PORT}/webhook/sms`);
-  console.log(`Queue API: http://localhost:${PORT}/api/queue`);
-  cleanupExpiredPasses();
-  setInterval(cleanupExpiredPasses, 60 * 1000);
-  startTelegramPolling();
-});
+if (!IS_VERCEL && require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`Twilio webhook: http://localhost:${PORT}/webhook/sms`);
+    console.log(`Queue API: http://localhost:${PORT}/api/queue`);
+    cleanupExpiredPasses();
+    setInterval(cleanupExpiredPasses, 60 * 1000);
+    startTelegramPolling();
+  });
+}
+
+module.exports = app;
