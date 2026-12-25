@@ -252,6 +252,9 @@
         form.reset();
         document.getElementById('sender').focus();
         await loadQueue();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        sendFeedback.textContent = err.error || 'Message ignored by filter.';
       }
     });
 

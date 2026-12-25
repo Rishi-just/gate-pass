@@ -41,6 +41,7 @@ loadEnv();
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN; // Set in .env
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WARDEN_CHAT_ID = process.env.WARDEN_CHAT_ID;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
 // Middleware
 app.use(cors());
@@ -78,31 +79,88 @@ function generatePassId(queue = []) {
   return code;
 }
 
-// Simple keyword extraction (same logic as frontend)
-function extractContext(message) {
-  const direction = message.toLowerCase().includes('out') ? 'Going out' : 'Coming in';
-  const timeMatch = message.match(/(\d{1,2}\s*(?:am|pm|AM|PM))/i);
+// Fallback rule-based filter & context extraction
+function extractContextFallback(message) {
+  const lower = String(message || '').toLowerCase();
+  const hasPassIntent = /\b(gate\s*pass|out\s*pass|pass|leave|go\s*out|going\s*out|come\s*in|coming\s*in|outside|exit|entry|return|permission)\b/i.test(lower);
+  const direction = /\b(out|leave|exit|outside)\b/i.test(lower)
+    ? 'Going out'
+    : (/\b(in|return|entry|back)\b/i.test(lower) ? 'Coming in' : 'Not specified');
+  const timeMatch = message.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm))/i);
   const time = timeMatch ? timeMatch[1].toUpperCase() : 'Not specified';
-  return { direction, time };
+  return {
+    isGatePassRequest: hasPassIntent,
+    direction,
+    time,
+    reason: hasPassIntent ? 'Matched gate pass request' : 'Not a gate pass request'
+  };
+}
+
+// AI filter (uses Gemini if GEMINI_API_KEY is set, otherwise smart fallback)
+async function analyzeMessageWithAI(message, sender) {
+  const fallback = extractContextFallback(message);
+  if (!GEMINI_API_KEY) return { ...fallback, filteredBy: 'rules' };
+
+  try {
+    const prompt = [
+      'Classify if this message is a student gate pass request (to go out or come in).',
+      'Ignore greetings, spam, or unrelated chat.',
+      `Sender: ${sender}`,
+      `Message: "${message}"`,
+      'Return JSON only: {"isGatePassRequest": boolean, "direction": "Going out"|"Coming in"|"Not specified", "time": string, "reason": string}'
+    ].join('\n');
+
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+      }
+    );
+    const data = await resp.json();
+    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!raw) return { ...fallback, filteredBy: 'rules' };
+    const parsed = JSON.parse(raw);
+    return {
+      isGatePassRequest: Boolean(parsed.isGatePassRequest),
+      direction: parsed.direction || fallback.direction,
+      time: parsed.time || fallback.time,
+      reason: parsed.reason || fallback.reason,
+      filteredBy: 'gemini'
+    };
+  } catch (err) {
+    console.error('AI filter error:', err.message);
+    return { ...fallback, filteredBy: 'rules' };
+  }
 }
 
 // Twilio webhook endpoint - receives incoming SMS
-app.post('/webhook/sms', (req, res) => {
+app.post('/webhook/sms', async (req, res) => {
   const from = req.body.From || 'Unknown';
   const body = req.body.Body || '';
   const messageSid = req.body.MessageSid;
 
   console.log(`Incoming SMS from ${from}: ${body}`);
 
-  const queue = loadQueue();
-  const { direction, time } = extractContext(body);
+  const analysis = await analyzeMessageWithAI(body, from);
+  if (!analysis.isGatePassRequest) {
+    console.log(`Ignored non-pass SMS from ${from}: ${analysis.reason}`);
+    const twiml = new MessagingResponse();
+    return res.type('text/xml').send(twiml.toString());
+  }
 
+  const queue = loadQueue();
   const newRequest = {
     id: messageSid || Date.now().toString(),
     sender: from,
     message: body,
-    direction,
-    time,
+    direction: analysis.direction,
+    time: analysis.time,
+    filteredBy: analysis.filteredBy,
     status: 'new',
     createdAt: new Date().toISOString()
   };
@@ -122,21 +180,29 @@ app.get('/api/queue', (req, res) => {
 });
 
 // API: Add new request (for test form)
-app.post('/api/queue', (req, res) => {
+app.post('/api/queue', async (req, res) => {
   const { sender, message } = req.body;
   if (!sender || !message) {
     return res.status(400).json({ error: 'sender and message required' });
   }
 
-  const queue = loadQueue();
-  const { direction, time } = extractContext(message);
+  const analysis = await analyzeMessageWithAI(message, sender);
+  if (!analysis.isGatePassRequest) {
+    return res.status(400).json({
+      ignored: true,
+      error: `Ignored: ${analysis.reason}`,
+      filteredBy: analysis.filteredBy
+    });
+  }
 
+  const queue = loadQueue();
   const newRequest = {
     id: Date.now().toString(),
     sender,
     message,
-    direction,
-    time,
+    direction: analysis.direction,
+    time: analysis.time,
+    filteredBy: analysis.filteredBy,
     status: 'new',
     createdAt: new Date().toISOString()
   };
@@ -396,16 +462,26 @@ async function handleTelegramUpdate(update) {
 
   console.log(`Incoming Telegram from ${sender} (${chatId}): ${text}`);
 
+  const analysis = await analyzeMessageWithAI(text, sender);
+  if (!analysis.isGatePassRequest) {
+    console.log(`Ignored non-pass Telegram from ${sender}: ${analysis.reason}`);
+    await sendTelegramMessage(
+      chatId,
+      'Ignored: Not a gate pass request. Example: "I need a gate pass to go out at 4 PM"'
+    );
+    return;
+  }
+
   const queue = loadQueue();
-  const { direction, time } = extractContext(text);
   const newRequest = {
     id: `tg-${msg.message_id}-${Date.now()}`,
     source: 'telegram',
     chatId,
     sender,
     message: text,
-    direction,
-    time,
+    direction: analysis.direction,
+    time: analysis.time,
+    filteredBy: analysis.filteredBy,
     status: 'new',
     createdAt: new Date().toISOString()
   };
